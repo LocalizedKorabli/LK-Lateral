@@ -70,14 +70,14 @@ fn read_cached_most_metadata() -> Option<Vec<localization::MostMetadataItem>> {
 }
 
 #[tauri::command]
-async fn download_and_install_lgc(app: tauri::AppHandle, lgc_path: String, lang_id: Option<String>) -> Result<String, String> {
+async fn download_and_install_lgc(app: tauri::AppHandle, lgc_path: String, lang_id: Option<String>) -> Result<(localization::LgcMetadata, bool), String> {
     let app_config = config::load_config().unwrap_or_default();
     let proxy_url = config::build_proxy_url(&app_config.proxy);
     localization::install_lgc(Some(&app), &lgc_path, lang_id.as_deref(), proxy_url.as_deref()).await
 }
 
 #[tauri::command]
-async fn download_and_install_most(app: tauri::AppHandle, most_path: String, lang_id: String) -> Result<String, String> {
+async fn download_and_install_most(app: tauri::AppHandle, most_path: String, lang_id: String) -> Result<Vec<localization::MostMetadataItem>, String> {
     let app_config = config::load_config().unwrap_or_default();
     let proxy_url = config::build_proxy_url(&app_config.proxy);
     localization::install_most(Some(&app), &most_path, &lang_id, proxy_url.as_deref()).await
@@ -202,10 +202,11 @@ async fn check_lateral_update() -> Result<Option<UpdateInfo>, String> {
     let client = localization::build_client(proxy_url.as_deref())?;
     let response = client
         .get(LATERAL_METADATA_URL)
+        .timeout(std::time::Duration::from_secs(15))
         .send()
         .await
         .map_err(|e| format!("Failed to fetch update metadata: {}", e))?;
-    let info: UpdateInfo = response
+    let info: UpdateInfo = response.error_for_status().map_err(|e| e.to_string())?
         .json()
         .await
         .map_err(|e| format!("Failed to parse update metadata: {}", e))?;
@@ -229,14 +230,21 @@ async fn download_and_install_update(app: tauri::AppHandle, download_url: String
     let app_config = config::load_config().unwrap_or_default();
     let proxy_url = config::build_proxy_url(&app_config.proxy);
     let client = localization::build_client(proxy_url.as_deref())?;
+    let url = reqwest::Url::parse(&download_url).map_err(|e| e.to_string())?;
+    if url.scheme() != "https" || url.host_str() != Some("dl.localizedkorabli.org")
+        || !url.path().starts_with("/lateral/app/") || !url.path().ends_with(".exe")
+    {
+        return Err("Invalid Lateral installer URL".into());
+    }
     let response = client
-        .get(&download_url)
+        .get(url)
         .send()
         .await
         .map_err(|e| format!("Failed to download update: {}", e))?;
+    let response = response.error_for_status().map_err(|e| e.to_string())?;
     let total_bytes = response.content_length().unwrap_or(0);
     let temp_dir = std::env::temp_dir();
-    let installer_path = temp_dir.join("LK-Lateral_Setup.exe");
+    let installer_path = temp_dir.join(format!("LK-Lateral_{}.exe", uuid::Uuid::new_v4()));
     let mut file = std::fs::File::create(&installer_path)
         .map_err(|e| format!("Failed to create installer file: {}", e))?;
     let mut stream = response.bytes_stream();

@@ -1,10 +1,11 @@
 <script lang="ts">
+  import { compareVersions, packageState, needsUpdate } from "./updates";
   import { invoke } from "@tauri-apps/api/core";
   import { open } from "@tauri-apps/plugin-dialog";
   import { listen } from "@tauri-apps/api/event";
   import { getTranslation, type Language, APP_LANG_TO_LGC_ID, APP_LANG_TO_MOST_ID } from "$lib/i18n";
 
-  let { lang = 'zh_CN', lgcRunning = false, mostRunning = false, onPathsChange, onRefreshRunning }: { lang?: Language; lgcRunning?: boolean; mostRunning?: boolean; onPathsChange?: (lgcPath: string, mostPath: string) => void; onRefreshRunning?: () => Promise<void> } = $props();
+  let { onInstalling, lang = 'zh_CN', lgcRunning = false, mostRunning = false, onPathsChange, onRefreshRunning }: { onInstalling: (busy: boolean) => void; lang?: Language; lgcRunning?: boolean; mostRunning?: boolean; onPathsChange?: (lgcPath: string, mostPath: string) => void; onRefreshRunning?: () => Promise<void> } = $props();
 
   interface ProgressPayload {
     step: string;
@@ -26,6 +27,7 @@
   }
 
   interface BaseStatus {
+    loc_sha256?: string | null;
     path: string;
     version: string;
     loc_installed: boolean;
@@ -36,6 +38,8 @@
   type LgcStatus = BaseStatus;
 
   interface MostStatus {
+    loc_app_sha256?: string | null;
+    loc_mods_sha256?: string | null;
     path: string;
     version: string;
     loc_installed: boolean;
@@ -50,6 +54,7 @@
   }
 
   interface LgcMetadata {
+    sha256?: string | null;
     path: string;
     version: string;
     supported_lgc_version: string;
@@ -57,6 +62,7 @@
   }
 
   interface L10nPackage {
+    sha256?: string | null;
     path: string;
     version: string;
     supported_most_version?: string;
@@ -201,16 +207,10 @@
     startWaitPolling();
   }
 
-  function compareVersions(a: string, b: string): number {
-    const partsA = a.split('.').map(Number);
-    const partsB = b.split('.').map(Number);
-    for (let i = 0; i < Math.max(partsA.length, partsB.length); i++) {
-      const na = partsA[i] || 0;
-      const nb = partsB[i] || 0;
-      if (na > nb) return 1;
-      if (na < nb) return -1;
-    }
-    return 0;
+  function installError(e: unknown) {
+    const key = String(e);
+    if (key.startsWith('Invalid metadata:')) return t('error.fetch_metadata_failed');
+    return key.startsWith('error.') || key.startsWith('label.') ? t(key) : key;
   }
 
   function addPathUnique(paths: string[], newPath: string): string[] {
@@ -242,6 +242,7 @@
     mostPath = selected;
     await savePathsToConfig(lgcPaths, mostPaths);
     await checkMostStatus();
+    autoSelectMostLang();
   }
 
   async function checkLgcStatus() {
@@ -255,19 +256,35 @@
   }
 
   async function fetchMetadata() {
+    let valid = true;
     const cachedLgc = await invoke<LgcMetadata | null>('read_cached_lgc_metadata');
-    if (cachedLgc) lgcMetadata = cachedLgc;
+    if (!lgcMetadata && cachedLgc) lgcMetadata = cachedLgc;
     const cachedMost = await invoke<MostMetadataItem[] | null>('read_cached_most_metadata');
-    if (cachedMost) mostMetadata = cachedMost;
-    try { lgcMetadata = await invoke<LgcMetadata>('fetch_lgc_metadata'); } catch {}
-    try { mostMetadata = await invoke<MostMetadataItem[]>('fetch_most_metadata'); } catch {}
+    if (!mostMetadata && cachedMost) mostMetadata = cachedMost;
+    try { lgcMetadata = await invoke<LgcMetadata>('fetch_lgc_metadata'); }
+    catch (e) {
+      if (String(e).startsWith('Invalid metadata:')) {
+        lgcMetadata = null;
+        valid = false;
+      }
+    }
+    try { mostMetadata = await invoke<MostMetadataItem[]>('fetch_most_metadata'); }
+    catch (e) {
+      if (String(e).startsWith('Invalid metadata:')) {
+        mostMetadata = null;
+        valid = false;
+      }
+    }
+    if (!valid) showToast(t('error.fetch_metadata_failed'), 'error');
+    return valid;
   }
 
   async function refreshAll() {
+    if (installLoading.lgc || installLoading.most) return;
     refreshing = true;
     try {
-      await Promise.all([checkLgcStatus(), checkMostStatus(), fetchMetadata(), onRefreshRunning?.()]);
-      showToast(t('dialog.refresh_complete'), 'success');
+      const [, , valid] = await Promise.all([checkLgcStatus(), checkMostStatus(), fetchMetadata(), onRefreshRunning?.()]);
+      if (valid) showToast(t('dialog.refresh_complete'), 'success');
     } catch {
       showToast(t('error.scan_failed'), 'error');
     }
@@ -354,6 +371,10 @@
   }
 
   function autoSelectMostLang() {
+    if (mostStatus?.loc_installed) {
+      mostLangId = mostStatus.loc_language;
+      return;
+    }
     if (mostLangId) return;
     if (!mostMetadata) return;
     const preferred = APP_LANG_TO_MOST_ID[lang];
@@ -377,27 +398,17 @@
     if (cmp > 0) { showToast(t('label.localization_not_ready'), 'warning'); return; }
     installLoading = { ...installLoading, lgc: true };
     try {
-      await invoke('download_and_install_lgc', { lgcPath, langId: lgcLangId || null });
-      showToast(t('dialog.install_success'), 'success');
+      const [metadata, applied] = await invoke<[LgcMetadata, boolean]>('download_and_install_lgc', { lgcPath, langId: lgcLangId || null });
+      lgcMetadata = metadata;
+      showToast(t(applied ? 'dialog.install_success' : 'error.language_not_applied'), applied ? 'success' : 'warning');
       await checkLgcStatus();
-    } catch (e) { lgcProgress = { visible: false, percent: 0, message: '', downloadedBytes: 0, totalBytes: 0 }; showToast(t('dialog.install_failed_detail', { error: String(e) }), 'error'); }
+    } catch (e) { lgcProgress = { visible: false, percent: 0, message: '', downloadedBytes: 0, totalBytes: 0 }; showToast(t('dialog.install_failed_detail', { error: installError(e) }), 'error'); }
     installLoading = { ...installLoading, lgc: false };
   }
 
   async function updateLgc() {
     if (!lgcPath) return;
-    await ensureAppClosed('lgc', doUpdateLgc, t('button.update_localization'));
-  }
-
-  async function doUpdateLgc() {
-    if (!lgcPath) return;
-    installLoading = { ...installLoading, lgc: true };
-    try {
-      await invoke('download_and_install_lgc', { lgcPath, langId: lgcLangId || null });
-      showToast(t('dialog.install_success'), 'success');
-      await checkLgcStatus();
-    } catch (e) { lgcProgress = { visible: false, percent: 0, message: '', downloadedBytes: 0, totalBytes: 0 }; showToast(t('dialog.install_failed_detail', { error: String(e) }), 'error'); }
-    installLoading = { ...installLoading, lgc: false };
+    await ensureAppClosed('lgc', doInstallLgc, t('button.update_localization'));
   }
 
   async function installMost() {
@@ -409,35 +420,22 @@
     if (!mostPath || !mostMetadata || !mostLangId || !mostStatus?.version) return;
     const langEntry = mostMetadata.find(m => m.id === mostLangId);
     if (!langEntry) { showToast(t('error.fetch_metadata_failed'), 'error'); return; }
-    const supportedVer = langEntry.l10n_app.supported_most_version || '';
-    if (supportedVer) {
-      const cmp = compareVersions(mostStatus.version, supportedVer);
+    for (const cmp of compatibility(langEntry, mostStatus.version)) {
       if (cmp < 0) { showToast(t('label.update_first'), 'warning'); return; }
       if (cmp > 0) { showToast(t('label.localization_not_ready'), 'warning'); return; }
     }
     installLoading = { ...installLoading, most: true };
     try {
-      await invoke('download_and_install_most', { mostPath, langId: mostLangId });
+      mostMetadata = await invoke<MostMetadataItem[]>('download_and_install_most', { mostPath, langId: mostLangId });
       showToast(t('dialog.install_success'), 'success');
       await checkMostStatus();
-    } catch (e) { mostProgress = { visible: false, percent: 0, message: '', downloadedBytes: 0, totalBytes: 0 }; showToast(t('dialog.install_failed_detail', { error: String(e) }), 'error'); }
+    } catch (e) { mostProgress = { visible: false, percent: 0, message: '', downloadedBytes: 0, totalBytes: 0 }; showToast(t('dialog.install_failed_detail', { error: installError(e) }), 'error'); }
     installLoading = { ...installLoading, most: false };
   }
 
   async function updateMost() {
     if (!mostPath) return;
-    await ensureAppClosed('most', doUpdateMost, t('button.update_localization'));
-  }
-
-  async function doUpdateMost() {
-    if (!mostPath) return;
-    installLoading = { ...installLoading, most: true };
-    try {
-      await invoke('download_and_install_most', { mostPath, langId: mostLangId || mostStatus?.loc_language || '' });
-      showToast(t('dialog.install_success'), 'success');
-      await checkMostStatus();
-    } catch (e) { mostProgress = { visible: false, percent: 0, message: '', downloadedBytes: 0, totalBytes: 0 }; showToast(t('dialog.install_failed_detail', { error: String(e) }), 'error'); }
-    installLoading = { ...installLoading, most: false };
+    await ensureAppClosed('most', doInstallMost, t('button.update_localization'));
   }
 
   async function fullUninstallLgc() {
@@ -551,15 +549,11 @@
     return t('status.localization_installed');
   });
 
-  let lgcNeedsUpdate = $derived.by(() => {
-    if (!lgcStatus?.loc_installed || !lgcMetadata) return false;
-    return compareVersions(lgcMetadata.version, lgcStatus.loc_version) > 0;
-  });
-
-  let lgcIsLatest = $derived.by(() => {
-    if (!lgcStatus?.loc_installed || !lgcMetadata) return false;
-    return compareVersions(lgcMetadata.version, lgcStatus.loc_version) <= 0;
-  });
+  let lgcState: ReturnType<typeof packageState> | undefined = $derived.by(() => lgcStatus?.loc_installed && lgcMetadata && !lgcInstallDisabled()
+    ? packageState({ version: lgcStatus.loc_version, sha256: lgcStatus.loc_sha256 }, lgcMetadata)
+    : undefined);
+  let lgcNeedsUpdate = $derived(needsUpdate(lgcState));
+  let lgcIsLatest = $derived(lgcState === 'current' || lgcState === 'keep-local');
 
   let lgcAppTooOld = $derived.by(() => {
     if (!lgcPath || !lgcStatus?.version || !lgcMetadata) return false;
@@ -571,55 +565,31 @@
     return compareVersions(lgcStatus.version, lgcMetadata.supported_lgc_version) > 0;
   });
 
-  let mostAppTooOld = $derived.by(() => {
-    if (!mostPath || !mostStatus?.version || !mostMetadata || !mostMetadata.length) return false;
-    const langEntry = mostLangId
-      ? mostMetadata.find(m => m.id === mostLangId)
-      : mostMetadata[0];
-    if (!langEntry) return false;
-    const sv = langEntry.l10n_app.supported_most_version || '';
-    return !!sv && compareVersions(mostStatus.version, sv) < 0;
-  });
+  function compatibility(entry: MostMetadataItem, version: string) {
+    return [entry.l10n_app, entry.l10n_mods].map(pkg =>
+      pkg.supported_most_version ? compareVersions(version, pkg.supported_most_version) : 0);
+  }
 
-  let mostAppTooNew = $derived.by(() => {
-    if (!mostPath || !mostStatus?.version || !mostMetadata || !mostMetadata.length) return false;
-    const langEntry = mostLangId
-      ? mostMetadata.find(m => m.id === mostLangId)
-      : mostMetadata[0];
-    if (!langEntry) return false;
-    const sv = langEntry.l10n_app.supported_most_version || '';
-    return !!sv && compareVersions(mostStatus.version, sv) > 0;
-  });
+  let selectedVersions = $derived.by(() => selectedEntry && mostStatus?.version
+    ? compatibility(selectedEntry, mostStatus.version) : []);
+  let mostAppTooOld = $derived(selectedVersions.includes(-1));
+  let mostAppTooNew = $derived(selectedVersions.includes(1));
 
-  let mostNeedsUpdate = $derived.by(() => {
-    if (!mostStatus?.loc_installed || !mostMetadata) return false;
-    const langEntry = mostMetadata.find(m => m.id === mostStatus.loc_language);
-    if (!langEntry) return false;
-    return compareVersions(langEntry.l10n_app.version, mostStatus.loc_app_version) > 0
-        || compareVersions(langEntry.l10n_mods.version, mostStatus.loc_mods_version) > 0;
-  });
-
-  let mostIsLatest = $derived.by(() => {
-    if (!mostStatus?.loc_installed || !mostMetadata) return false;
-    const langEntry = mostMetadata.find(m => m.id === mostStatus.loc_language);
-    if (!langEntry) return true;
-    return compareVersions(langEntry.l10n_app.version, mostStatus.loc_app_version) <= 0
-        && compareVersions(langEntry.l10n_mods.version, mostStatus.loc_mods_version) <= 0;
-  });
-
-  let mostAppNeedsUpdate = $derived.by(() => {
-    if (!mostStatus?.loc_installed || !mostMetadata) return false;
-    const langEntry = mostMetadata.find(m => m.id === mostStatus.loc_language);
-    if (!langEntry) return false;
-    return compareVersions(langEntry.l10n_app.version, mostStatus.loc_app_version) > 0;
-  });
-
-  let mostModsNeedsUpdate = $derived.by(() => {
-    if (!mostStatus?.loc_installed || !mostMetadata) return false;
-    const langEntry = mostMetadata.find(m => m.id === mostStatus.loc_language);
-    if (!langEntry) return false;
-    return compareVersions(langEntry.l10n_mods.version, mostStatus.loc_mods_version) > 0;
-  });
+  let installedEntry = $derived.by(() => mostMetadata?.find(m => m.id === mostStatus?.loc_language));
+  let selectedEntry = $derived.by(() => mostMetadata?.find(m => m.id === mostLangId));
+  let comparable = $derived.by(() => mostStatus?.loc_installed && mostStatus.version && installedEntry
+    && compatibility(installedEntry, mostStatus.version).every(cmp => cmp === 0));
+  let appState: ReturnType<typeof packageState> | undefined = $derived.by(() => comparable && mostStatus && installedEntry
+    ? packageState({ version: mostStatus.loc_app_version, sha256: mostStatus.loc_app_sha256 }, installedEntry.l10n_app)
+    : undefined);
+  let modsState: ReturnType<typeof packageState> | undefined = $derived.by(() => comparable && mostStatus && installedEntry
+    ? packageState({ version: mostStatus.loc_mods_version, sha256: mostStatus.loc_mods_sha256 }, installedEntry.l10n_mods)
+    : undefined);
+  let mostAppNeedsUpdate = $derived(needsUpdate(appState));
+  let mostModsNeedsUpdate = $derived(needsUpdate(modsState));
+  let mostNeedsUpdate = $derived(mostAppNeedsUpdate || mostModsNeedsUpdate);
+  let wouldDowngrade = $derived(mostNeedsUpdate && (appState === 'keep-local' || modsState === 'keep-local'));
+  let mostIsLatest = $derived(comparable && !mostNeedsUpdate && appState !== 'reject' && modsState !== 'reject');
 
   let mostLangSwitched = $derived.by(() => {
     if (!mostStatus?.loc_installed || !mostLangId) return false;
@@ -627,7 +597,7 @@
   });
 
   function lgcInstallDisabled() {
-    return !lgcPath || !lgcStatus?.version || installLoading.lgc
+    return refreshing || !lgcPath || !lgcMetadata || !lgcStatus?.version || installLoading.lgc
       || lgcAppTooOld || lgcAppTooNew;
   }
 
@@ -682,9 +652,11 @@
   }
 
   function mostInstallDisabled() {
-    if (!mostPath || !mostStatus?.version || installLoading.most || !mostLangId) return true;
+    if (refreshing || !mostPath || !mostStatus?.version || installLoading.most || !selectedEntry) return true;
     return mostAppTooOld || mostAppTooNew;
   }
+
+  $effect(() => onInstalling(installLoading.lgc || installLoading.most));
 
   let initialized = false;
   $effect(() => { if (!initialized) { initialized = true; loadAndSelect(); } });
@@ -777,7 +749,7 @@
           {#if lgcStatus?.loc_installed}
             {lgcStatus.loc_version || '?'}
             {#if lgcNeedsUpdate}
-              <span class="badge badge-info ml-1.5">{t('label.update_available')}</span>
+              <span class="badge badge-info ml-1.5">{t(lgcState === 'reverify' ? 'label.reverify' : 'label.update_available')}</span>
             {/if}
           {:else}
             {t('status.localization_not_installed')}
@@ -808,7 +780,7 @@
           <button class="btn btn-sm btn-outline" onclick={setLgcLanguage}>{t('button.apply_language')}</button>
         {/if}
         {#if lgcStatus?.loc_installed}
-          <div class="{!lgcNeedsUpdate ? 'tooltip' : ''}" data-tip={!lgcNeedsUpdate ? t('status.up_to_date') : ''}>
+          <div class="{lgcIsLatest ? 'tooltip' : ''}" data-tip={lgcIsLatest ? t('status.up_to_date') : ''}>
             <button class="btn btn-sm btn-primary" onclick={updateLgc} disabled={!lgcNeedsUpdate || installLoading.lgc}>
               {#if installLoading.lgc}<svg class="animate-spin h-3 w-3 text-muted" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>{/if}
               {t('button.update_localization')}
@@ -868,7 +840,7 @@
           {#if mostStatus?.loc_installed}
             {mostStatus.loc_app_version || '?'}
             {#if mostAppNeedsUpdate}
-              <span class="badge badge-info ml-1.5">{t('label.update_available')}</span>
+              <span class="badge badge-info ml-1.5">{t(appState === 'reverify' ? 'label.reverify' : 'label.update_available')}</span>
             {/if}
           {:else}
             {t('status.localization_not_installed')}
@@ -879,7 +851,7 @@
           {#if mostStatus?.loc_installed}
             {mostStatus.loc_mods_version || '?'}
             {#if mostModsNeedsUpdate}
-              <span class="badge badge-info ml-1.5">{t('label.update_available')}</span>
+              <span class="badge badge-info ml-1.5">{t(modsState === 'reverify' ? 'label.reverify' : 'label.update_available')}</span>
             {/if}
           {:else}
             {t('status.localization_not_installed')}
@@ -907,8 +879,13 @@
       {/if}
       <div class="card-actions justify-end mt-3">
         {#if mostStatus?.loc_installed}
-          {@const btnEnabled = mostNeedsUpdate || mostLangSwitched}
-          <div class="{!btnEnabled ? 'tooltip' : ''}" data-tip={!btnEnabled && !mostLangId ? t('label.select_language_first') : (!btnEnabled ? t('status.up_to_date') : '')}>
+          {@const btnEnabled = selectedEntry && !mostInstallDisabled() && (mostLangSwitched || (mostNeedsUpdate && !wouldDowngrade))}
+          {#if mostMetadata && (!installedEntry || !selectedEntry)}
+            <span class="text-xs text-warning">{t('label.select_language_first')}</span>
+          {:else if wouldDowngrade && !mostLangSwitched}
+            <span class="text-xs text-warning">{t('error.downgrade')}</span>
+          {/if}
+          <div class="{mostIsLatest && !mostLangSwitched ? 'tooltip' : ''}" data-tip={mostIsLatest && !mostLangSwitched ? t('status.up_to_date') : ''}>
             <button class="btn btn-sm btn-primary" onclick={mostLangSwitched ? installMost : updateMost} disabled={!btnEnabled || installLoading.most}>
               {#if installLoading.most}<svg class="animate-spin h-3 w-3 text-muted" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>{/if}
               {t('button.update_localization')}

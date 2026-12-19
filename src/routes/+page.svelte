@@ -5,6 +5,9 @@
   import { getTranslation, type Language } from "$lib/i18n";
   import { invoke } from "@tauri-apps/api/core";
 
+  let ready = $state(false);
+  let updating = $state(false);
+  let installing = $state(false);
   let activeTab: number = $state(0);
   let lang: Language = $state('zh_CN');
   let theme: 'light' | 'dark' = $state('light');
@@ -84,7 +87,7 @@
   });
 
   $effect(() => {
-    loadConfig();
+    loadConfig().then(() => { ready = true; });
   });
 </script>
 
@@ -92,13 +95,13 @@
   <!-- Header -->
   <header class="flex items-center justify-between px-6 pt-5 pb-0 shrink-0">
     <nav class="tabs">
-      <button class="tab" class:tab-active={activeTab === 0} onclick={() => (activeTab = 0)}>
+      <button disabled={updating} class="tab" class:tab-active={activeTab === 0} onclick={() => (activeTab = 0)}>
         {t('menu.home')}
       </button>
-      <button class="tab" class:tab-active={activeTab === 1} onclick={() => (activeTab = 1)}>
+      <button disabled={updating} class="tab" class:tab-active={activeTab === 1} onclick={() => (activeTab = 1)}>
         {t('menu.settings')}
       </button>
-      <button class="tab" class:tab-active={activeTab === 2} onclick={() => (activeTab = 2)}>
+      <button disabled={updating} class="tab" class:tab-active={activeTab === 2} onclick={() => (activeTab = 2)}>
         {t('menu.about')}
       </button>
     </nav>
@@ -123,13 +126,15 @@
   <!-- Content -->
   <main class="flex-1 overflow-y-auto p-6">
     <div style="display: {activeTab === 0 ? 'contents' : 'none'}">
-      <HomeTab {lang} lgcRunning={gLgcRunning} mostRunning={gMostRunning} {onPathsChange} {onRefreshRunning} />
+      <HomeTab {lang} onInstalling={(busy) => installing = busy} lgcRunning={gLgcRunning} mostRunning={gMostRunning} {onPathsChange} {onRefreshRunning} />
     </div>
     <div style="display: {activeTab === 1 ? 'contents' : 'none'}">
       <SettingsTab {lang} {onLangChange} />
     </div>
     <div style="display: {activeTab === 2 ? 'contents' : 'none'}">
-      <AboutTab {lang} />
+      {#if ready}
+        <AboutTab {lang} {installing} bind:downloadingUpdate={updating} onDownload={() => activeTab = 2} />
+      {/if}
     </div>
   </main>
 </div>

@@ -1,15 +1,22 @@
 <script lang="ts">
+  import { ask } from "@tauri-apps/plugin-dialog";
+  import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { getTranslation, type Language } from "$lib/i18n";
   import { openUrl } from "@tauri-apps/plugin-opener";
 
-  let { lang = 'zh_CN' }: { lang?: Language } = $props();
+  let { lang, installing, downloadingUpdate = $bindable(false), onDownload }: {
+    lang: Language;
+    installing: boolean;
+    downloadingUpdate?: boolean;
+    onDownload: () => void;
+  } = $props();
 
   let appVersion: string = $state('');
   let updateInfo: { version: string; path: string } | null = $state(null);
   let checkingUpdate: boolean = $state(false);
-  let downloadingUpdate: boolean = $state(false);
+  let checkFailed = $state(false);
   let downloadPercent: number = $state(0);
   let toastMessage: string | null = $state(null);
   let toastType: 'success' | 'error' | 'info' = $state('info');
@@ -32,19 +39,22 @@
     }
   }
 
-  async function checkUpdate() {
+  async function checkUpdate(startup = false) {
+    checkFailed = false;
     checkingUpdate = true;
     try {
       updateInfo = await invoke<{ version: string; path: string } | null>('check_lateral_update');
     } catch {
       updateInfo = null;
-      showToast(t('error.update_check_failed'), 'error');
+      checkFailed = true;
+      if (!startup) showToast(t('error.update_check_failed'), 'error');
     }
     checkingUpdate = false;
   }
 
   async function doUpdate() {
-    if (!updateInfo) return;
+    if (!updateInfo || downloadingUpdate || installing) return;
+    onDownload();
     downloadingUpdate = true;
     downloadPercent = 0;
     try {
@@ -55,30 +65,36 @@
     }
   }
 
-  const unlisteners: (() => void)[] = [];
+  let promptPending = $state(false);
+
+  async function promptUpdate() {
+    if (!updateInfo) return;
+    const message = t('about.update_available', { version: updateInfo.version });
+    const accepted = await ask(message + '\n' + t('about.install_prompt'), {
+      title: 'LK-Lateral',
+      okLabel: t('about.update_now'),
+      cancelLabel: t('button.cancel'),
+    }).catch(() => false);
+    if (accepted) await doUpdate();
+  }
 
   $effect(() => {
-    return () => {
-      for (const fn of unlisteners) fn();
-    };
+    if (promptPending && !installing) {
+      promptPending = false;
+      void promptUpdate();
+    }
   });
 
-  $effect(() => {
-    loadInfo();
-  });
-
-  $effect(() => {
-    if (appVersion) checkUpdate();
-  });
-
-  $effect(() => {
+  onMount(() => {
+    void loadInfo();
+    void checkUpdate(true).then(() => { promptPending = !!updateInfo; });
     const cancel = listen<{ percent: number; downloaded_bytes: number; total_bytes: number }>(
       'update-download-progress',
       (event) => {
         downloadPercent = event.payload.percent;
       }
     );
-    cancel.then((fn) => { unlisteners.push(fn); });
+    return () => { void cancel.then(fn => fn()); };
   });
 </script>
 
@@ -92,6 +108,8 @@
     <span class="text-sm">v{appVersion}</span>
     {#if updateInfo}
       <span class="badge badge-success">{t('about.update_available', { version: updateInfo.version })}</span>
+    {:else if checkFailed}
+      <span class="text-xs text-muted">{t('error.update_check_failed')}</span>
     {:else if !checkingUpdate}
       <span class="badge badge-muted">{t('label.latest')}</span>
     {/if}
@@ -108,11 +126,11 @@
       <span class="text-xs text-muted">{t('about.update_download_progress', { percent: String(downloadPercent) })}</span>
     </div>
   {:else if updateInfo}
-    <button class="btn btn-sm btn-primary" onclick={doUpdate}>
+    <button class="btn btn-sm btn-primary" disabled={installing} onclick={doUpdate}>
       {t('about.update_now')}
     </button>
   {:else}
-    <button class="btn btn-sm btn-outline" onclick={checkUpdate}>
+    <button class="btn btn-sm btn-outline" onclick={() => checkUpdate()}>
       {t('about.check_update')}
     </button>
   {/if}

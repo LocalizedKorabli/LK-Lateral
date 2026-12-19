@@ -13,6 +13,16 @@ const METADATA_BASE_URL: &str = "https://localizedkorabli.org";
 const LGC_METADATA_URL: &str = "https://localizedkorabli.org/metadata/lgc/l10n.json";
 const MOST_METADATA_URL: &str = "https://localizedkorabli.org/metadata/most/l10n.json";
 
+fn package_hash<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<String>, D::Error> {
+    let hash = Option::<String>::deserialize(de)?;
+    if let Some(value) = &hash {
+        if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(serde::de::Error::custom("Invalid package SHA-256"));
+        }
+    }
+    Ok(hash.map(|h| h.to_ascii_lowercase()))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LgcLanguage {
     pub id: String,
@@ -21,6 +31,8 @@ pub struct LgcLanguage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LgcMetadata {
+    #[serde(default, deserialize_with = "package_hash")]
+    pub sha256: Option<String>,
     pub path: String,
     pub version: String,
     pub supported_lgc_version: String,
@@ -38,6 +50,8 @@ pub struct MostMetadataItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct L10nPackage {
+    #[serde(default, deserialize_with = "package_hash")]
+    pub sha256: Option<String>,
     pub path: String,
     pub version: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -46,6 +60,10 @@ pub struct L10nPackage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstInfo {
+    #[serde(default)]
+    pub loc_sha256: Option<String>,
+    #[serde(default)]
+    pub loc_mods_sha256: Option<String>,
     pub language: String,
     pub date: String,
     pub loc_version: String,
@@ -81,6 +99,8 @@ pub struct ProgressPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LgcStatus {
+    #[serde(default)]
+    pub loc_sha256: Option<String>,
     pub path: String,
     pub version: String,
     pub loc_installed: bool,
@@ -90,6 +110,10 @@ pub struct LgcStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MostStatus {
+    #[serde(default)]
+    pub loc_app_sha256: Option<String>,
+    #[serde(default)]
+    pub loc_mods_sha256: Option<String>,
     pub path: String,
     pub version: String,
     pub loc_installed: bool,
@@ -179,11 +203,6 @@ fn save_most_metadata(metadata: &Vec<MostMetadataItem>) {
     }
 }
 
-fn is_in_download_cache(path: &Path) -> bool {
-    let cache_dir = get_app_data_dir().join("download_cache");
-    path.starts_with(&cache_dir)
-}
-
 fn compute_sha256(file_path: &Path) -> Result<String, String> {
     let mut file =
         std::fs::File::open(file_path).map_err(|e| format!("Failed to open file for hash: {}", e))?;
@@ -216,11 +235,12 @@ pub async fn fetch_lgc_metadata(proxy_url: Option<&str>) -> Result<LgcMetadata, 
         .get(LGC_METADATA_URL)
         .send()
         .await
-        .map_err(|e| format!("Failed to fetch LGC metadata: {}", e))?;
+        .map_err(|e| format!("Failed to fetch LGC metadata: {}", e))?
+        .error_for_status().map_err(|e| e.to_string())?;
     let metadata: LgcMetadata = response
         .json()
         .await
-        .map_err(|e| format!("Failed to parse LGC metadata: {}", e))?;
+        .map_err(|e| format!("Invalid metadata: {}", e))?;
     save_lgc_metadata(&metadata);
     Ok(metadata)
 }
@@ -233,11 +253,12 @@ pub async fn fetch_most_metadata(
         .get(MOST_METADATA_URL)
         .send()
         .await
-        .map_err(|e| format!("Failed to fetch Most metadata: {}", e))?;
+        .map_err(|e| format!("Failed to fetch Most metadata: {}", e))?
+        .error_for_status().map_err(|e| e.to_string())?;
     let metadata: Vec<MostMetadataItem> = response
         .json()
         .await
-        .map_err(|e| format!("Failed to parse Most metadata: {}", e))?;
+        .map_err(|e| format!("Invalid metadata: {}", e))?;
     save_most_metadata(&metadata);
     Ok(metadata)
 }
@@ -245,6 +266,7 @@ pub async fn fetch_most_metadata(
 pub async fn get_cached_lgc_metadata(proxy_url: Option<&str>) -> Result<LgcMetadata, String> {
     match fetch_lgc_metadata(proxy_url).await {
         Ok(m) => return Ok(m),
+        Err(e) if e.starts_with("Invalid metadata:") => return Err(e),
         Err(e) => {
             if let Some(cached) = load_cached_lgc_metadata() {
                 return Ok(cached);
@@ -259,6 +281,7 @@ pub async fn get_cached_most_metadata(
 ) -> Result<Vec<MostMetadataItem>, String> {
     match fetch_most_metadata(proxy_url).await {
         Ok(m) => return Ok(m),
+        Err(e) if e.starts_with("Invalid metadata:") => return Err(e),
         Err(e) => {
             if let Some(cached) = load_cached_most_metadata() {
                 return Ok(cached);
@@ -315,60 +338,55 @@ impl<'a> ProgressEmitter<'a> {
     }
 }
 
+struct Archive {
+    path: PathBuf,
+    sha256: String,
+}
+
+fn verify_archive(path: PathBuf, expected: Option<&str>) -> Result<Archive, String> {
+    let sha256 = compute_sha256(&path)?;
+    if expected.is_some_and(|hash| !hash.eq_ignore_ascii_case(&sha256)) {
+        return Err("error.package_hash".into());
+    }
+    Ok(Archive { path, sha256 })
+}
+
 async fn download_file_with_etag(
     url: &str,
+    expected: Option<&str>,
     proxy_url: Option<&str>,
     emitter: &ProgressEmitter<'_>,
-) -> Result<PathBuf, String> {
+) -> Result<Archive, String> {
     let resolved = resolve_url(url);
     let mut cache = load_etag_cache();
-
+    let mut cached = None;
     if let Some(entry) = cache.get(&resolved) {
-        let cached_path = PathBuf::from(&entry.cached_file);
-        if cached_path.exists() {
-            if entry.etag.is_empty() {
-                emitter.emit("downloading", 80, "Using cached file", "progress.cached", &[], 0, 0);
-                return Ok(cached_path);
-            }
-            let client = match build_client(proxy_url) {
-                Ok(c) => c,
-                Err(_) => {
-                    emitter.emit("downloading", 80, "Using cached file (offline)", "progress.cached", &[], 0, 0);
-                    return Ok(cached_path);
-                }
-            };
-            emitter.emit("downloading", 0, "Connecting...", "progress.connecting", &[], 0, 0);
-            let response = match client
-                .get(&resolved)
-                .header("If-None-Match", &entry.etag)
-                .send()
-                .await
-            {
-                Ok(r) => r,
-                Err(_) => {
-                    emitter.emit("downloading", 80, "Using cached file (offline)", "progress.cached", &[], 0, 0);
-                    return Ok(cached_path);
-                }
-            };
-            if response.status() == reqwest::StatusCode::NOT_MODIFIED {
-                emitter.emit("downloading", 80, "Using cached file (304 Not Modified)", "progress.cached", &[], 0, 0);
-                return Ok(cached_path);
+        match verify_archive(PathBuf::from(&entry.cached_file), expected) {
+            Ok(archive) if entry.etag.is_empty() => return Ok(archive),
+            Ok(archive) => cached = Some((archive, entry.etag.clone())),
+            Err(_) => {
+                cache.remove(&resolved);
+                save_etag_cache(&cache);
             }
         }
     }
 
-    let client = build_client(proxy_url)?;
     emitter.emit("downloading", 0, "Connecting...", "progress.connecting", &[], 0, 0);
-
-    let response = client
-        .get(&resolved)
-        .send()
-        .await
-        .map_err(|e| format!("Failed to download from {}: {}", resolved, e))?;
-
-    if !response.status().is_success() {
-        return Err(format!("Download failed with status: {}", response.status()));
-    }
+    let request = async {
+        let mut request = build_client(proxy_url)?.get(&resolved);
+        if let Some((_, etag)) = &cached {
+            request = request.header("If-None-Match", etag);
+        }
+        request.send().await.map_err(|e| e.to_string())
+    };
+    let response = match request.await {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) if r.status() == reqwest::StatusCode::NOT_MODIFIED => {
+            return cached.map(|(archive, _)| archive).ok_or_else(|| "Unexpected 304".into());
+        }
+        Ok(r) => return Err(format!("Download failed with status: {}", r.status())),
+        Err(e) => return cached.map(|(archive, _)| archive).ok_or(e),
+    };
 
     let etag = response.headers().get("etag").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
     let total_size = response.content_length().unwrap_or(0);
@@ -392,22 +410,23 @@ async fn download_file_with_etag(
         }
     }
 
-    let ext = if resolved.ends_with(".7z") { "7z" } else { "7z" };
-    let temp_path = std::env::temp_dir().join(format!("lk_lateral_{}.{}", Uuid::new_v4(), ext));
-    std::fs::write(&temp_path, &bytes)
-        .map_err(|e| format!("Failed to write temp file: {}", e))?;
-
     let cache_dir = get_app_data_dir().join("download_cache");
-    let _ = std::fs::create_dir_all(&cache_dir);
-    let cached = cache_dir.join(format!("{}.7z", Uuid::new_v4()));
-    let _ = std::fs::copy(&temp_path, &cached);
-    cache.insert(resolved.clone(), EtagEntry {
+    std::fs::create_dir_all(&cache_dir).map_err(|e| e.to_string())?;
+    let path = cache_dir.join(format!("{}.7z", Uuid::new_v4()));
+    let archive = std::fs::write(&path, &bytes)
+        .map_err(|e| e.to_string())
+        .and_then(|_| verify_archive(path.clone(), expected))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&path);
+            e
+        })?;
+    let mut cache = load_etag_cache();
+    cache.insert(resolved, EtagEntry {
         etag: etag.unwrap_or_default(),
-        cached_file: cached.to_string_lossy().to_string(),
+        cached_file: path.to_string_lossy().into_owned(),
     });
     save_etag_cache(&cache);
-
-    Ok(temp_path)
+    Ok(archive)
 }
 
 pub fn extract_7z(src: &Path, dst: &Path) -> Result<(), String> {
@@ -457,6 +476,15 @@ fn inst_info_path(target_dir: &Path) -> PathBuf {
     get_app_data_dir().join("instances").join(&hash[..16]).join("inst_info.json")
 }
 
+#[cfg(test)]
+fn get_app_data_dir() -> PathBuf {
+    thread_local! {
+        static ROOT: PathBuf = std::env::temp_dir().join(format!("lateral-test-{}", Uuid::new_v4()));
+    }
+    ROOT.with(Clone::clone)
+}
+
+#[cfg(not(test))]
 fn get_app_data_dir() -> PathBuf {
     if let Some(dir) = dirs::data_dir() {
         dir.join("lk-lateral")
@@ -623,50 +651,59 @@ pub fn check_installed(target_dir: &Path) -> Option<InstInfo> {
     Some(info)
 }
 
+fn check_compatibility(actual: &str, supported: &str) -> Result<(), String> {
+    if actual.is_empty() || supported.is_empty() {
+        return Err("error.fetch_metadata_failed".into());
+    }
+    if crate::version_newer(actual, supported) {
+        return Err("label.localization_not_ready".into());
+    }
+    if crate::version_newer(supported, actual) {
+        return Err("label.update_first".into());
+    }
+    Ok(())
+}
+
+fn prevent_downgrade(target: &Path, language: Option<&str>, app: &str, mods: &str) -> Result<(), String> {
+    // Read without invalidating an existing installation during preflight.
+    if let Some(info) = std::fs::read_to_string(inst_info_path(target)).ok()
+        .and_then(|s| serde_json::from_str::<InstInfo>(&s).ok())
+    {
+        if language.is_none_or(|id| id == info.language)
+            && (crate::version_newer(&info.loc_version, app)
+                || language.is_some() && crate::version_newer(&info.loc_mods_version, mods))
+        {
+            return Err("error.downgrade".into());
+        }
+    }
+    Ok(())
+}
+
 pub async fn install_lgc(
     app_handle: Option<&tauri::AppHandle>,
     lgc_path: &str,
     lang_id: Option<&str>,
     proxy_url: Option<&str>,
-) -> Result<String, String> {
+) -> Result<(LgcMetadata, bool), String> {
     let emitter = ProgressEmitter::new(app_handle, "lgc");
-    let target_dir = PathBuf::from(lgc_path);
-    if !target_dir.exists() {
-        return Err("LGC directory does not exist".to_string());
-    }
-
+    let target = Path::new(lgc_path);
+    let app_version = version::get_exe_version(lgc_path).ok_or("Missing LGC version")?;
     let metadata = fetch_lgc_metadata(proxy_url).await?;
-    let resolved_url = resolve_url(&metadata.path);
-
-    let temp_7z = download_file_with_etag(&resolved_url, proxy_url, &emitter).await?;
-    let temp_extract = std::env::temp_dir().join(format!("lk_lateral_extract_{}", Uuid::new_v4()));
-
-    let language = if let Some(lang) = lang_id {
-        if lang.is_empty() { "zh_CN" } else { lang }
-    } else {
-        "zh_CN"
-    };
-
-    let app_version = version::get_exe_version(lgc_path).unwrap_or_default();
-
-    let result = create_node_and_install(
-        &emitter,
-        &target_dir,
-        &temp_7z,
-        &temp_extract,
-        language,
-        &metadata.version,
-        &metadata.supported_lgc_version,
-        &app_version,
-    );
-
-    if let Some(lang) = lang_id {
-        if !lang.is_empty() {
-            let _ = set_lgc_language(lgc_path, lang);
-        }
+    check_compatibility(&app_version, &metadata.supported_lgc_version)?;
+    let selected = lang_id.filter(|id| !id.is_empty());
+    let language = selected.unwrap_or("zh_CN");
+    if !metadata.supported_languages.is_empty()
+        && !metadata.supported_languages.iter().any(|l| l.id.eq_ignore_ascii_case(language))
+    {
+        return Err("label.select_language_first".into());
     }
-
-    result
+    prevent_downgrade(target, None, &metadata.version, "")?;
+    let package = download_file_with_etag(&metadata.path, metadata.sha256.as_deref(), proxy_url, &emitter).await?;
+    install_archives(&emitter, target, language, &app_version, &metadata.supported_lgc_version,
+        (&metadata.version, package), None)?;
+    // The package is already installed even if preferences.xml is unavailable.
+    let applied = selected.is_none_or(|lang| set_lgc_language(lgc_path, lang).is_ok());
+    Ok((metadata, applied))
 }
 
 pub async fn install_most(
@@ -674,83 +711,60 @@ pub async fn install_most(
     most_path: &str,
     lang_id: &str,
     proxy_url: Option<&str>,
-) -> Result<String, String> {
+) -> Result<Vec<MostMetadataItem>, String> {
     let emitter = ProgressEmitter::new(app_handle, "most");
-    let target_dir = PathBuf::from(most_path);
-    if !target_dir.exists() {
-        return Err("Most directory does not exist".to_string());
-    }
-
+    let target = Path::new(most_path);
+    let app_version = version::get_exe_version(most_path).ok_or("Missing Most version")?;
     let metadata = fetch_most_metadata(proxy_url).await?;
-    let lang_entry = metadata
-        .iter()
-        .find(|m| m.id == lang_id)
-        .ok_or_else(|| format!("Language '{}' not found in metadata", lang_id))?;
-
-    let supported_version = lang_entry
-        .l10n_app
-        .supported_most_version
-        .clone()
-        .unwrap_or_default();
-
-    let app_url = resolve_url(&lang_entry.l10n_app.path);
-    let mods_url = resolve_url(&lang_entry.l10n_mods.path);
-
-    emitter.emit("downloading", 0, "Downloading localization app package...", "progress.downloading_app", &[], 0, 0);
-    let temp_app_7z = download_file_with_etag(&app_url, proxy_url, &emitter).await?;
-    emitter.emit("downloading", 0, "Downloading mods package...", "progress.downloading_mods", &[], 0, 0);
-    let temp_mods_7z = download_file_with_etag(&mods_url, proxy_url, &emitter).await?;
-
-    let temp_extract = std::env::temp_dir().join(format!("lk_lateral_extract_{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&temp_extract)
-        .map_err(|e| format!("Failed to create temp extract dir: {}", e))?;
-
-    emitter.emit("extracting", 82, "Extracting packages...", "progress.extracting", &[], 0, 0);
-    extract_7z(&temp_app_7z, &temp_extract)?;
-    extract_7z(&temp_mods_7z, &temp_extract)?;
-
-    if !is_in_download_cache(&temp_app_7z) {
-        let _ = std::fs::remove_file(&temp_app_7z);
-    }
-    if !is_in_download_cache(&temp_mods_7z) {
-        let _ = std::fs::remove_file(&temp_mods_7z);
-    }
-
-    let app_version = version::get_exe_version(most_path).unwrap_or_default();
-
-    let result = finalize_install(&emitter, &target_dir, &temp_extract, lang_id, &lang_entry.l10n_app.version, &lang_entry.l10n_mods.version, &supported_version, &app_version);
-
-    let _ = std::fs::remove_dir_all(&temp_extract);
-
-    if result.is_ok() {
-        let _ = patch_most_language_config();
-    }
-
-    result
+    install_most_packages(&emitter, target, lang_id, &app_version, &metadata, proxy_url).await?;
+    let _ = patch_most_language_config();
+    Ok(metadata)
 }
 
-fn create_node_and_install(
-    emitter: &ProgressEmitter,
-    target_dir: &Path,
-    temp_7z: &Path,
-    temp_extract: &Path,
-    language: &str,
-    version: &str,
-    supported_version: &str,
+async fn install_most_packages(
+    emitter: &ProgressEmitter<'_>,
+    target: &Path,
+    lang_id: &str,
     app_version: &str,
+    metadata: &[MostMetadataItem],
+    proxy_url: Option<&str>,
 ) -> Result<String, String> {
-    std::fs::create_dir_all(temp_extract)
-        .map_err(|e| format!("Failed to create temp extract dir: {}", e))?;
-    emitter.emit("extracting", 82, "Extracting localization package...", "progress.extracting", &[], 0, 0);
-    extract_7z(temp_7z, temp_extract)?;
-
-    let result = finalize_install(emitter, target_dir, temp_extract, language, version, "", supported_version, app_version);
-
-    if !is_in_download_cache(temp_7z) {
-        let _ = std::fs::remove_file(temp_7z);
+    let entry = metadata.iter().find(|m| m.id == lang_id).ok_or("label.select_language_first")?;
+    let app = &entry.l10n_app;
+    let mods = &entry.l10n_mods;
+    let supported = app.supported_most_version.as_deref().unwrap_or_default();
+    for requirement in [&app.supported_most_version, &mods.supported_most_version].into_iter().flatten() {
+        check_compatibility(app_version, requirement)?;
     }
-    let _ = std::fs::remove_dir_all(temp_extract);
+    prevent_downgrade(target, Some(lang_id), &app.version, &mods.version)?;
+    let ui = download_file_with_etag(&app.path, app.sha256.as_deref(), proxy_url, emitter).await?;
+    let resources = download_file_with_etag(&mods.path, mods.sha256.as_deref(), proxy_url, emitter).await?;
+    install_archives(emitter, target, lang_id, app_version, supported,
+        (&app.version, ui), Some((&mods.version, resources)))
+}
 
+fn install_archives(
+    emitter: &ProgressEmitter,
+    target: &Path,
+    language: &str,
+    app_version: &str,
+    supported: &str,
+    (version, app): (&str, Archive),
+    mods: Option<(&str, Archive)>,
+) -> Result<String, String> {
+    let dir = std::env::temp_dir().join(format!("lk_lateral_extract_{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).map_err(|e| e.to_string())?;
+    let result = (|| {
+        emitter.emit("extracting", 82, "Extracting packages...", "progress.extracting", &[], 0, 0);
+        extract_7z(&app.path, &dir)?;
+        if let Some((_, archive)) = &mods {
+            extract_7z(&archive.path, &dir)?;
+        }
+        finalize_install(emitter, target, &dir, language, version,
+            mods.as_ref().map_or("", |(v, _)| *v), supported, app_version,
+            app.sha256, mods.map(|(_, archive)| archive.sha256))
+    })();
+    let _ = std::fs::remove_dir_all(dir);
     result
 }
 
@@ -763,6 +777,8 @@ fn finalize_install(
     mods_version: &str,
     supported_version: &str,
     app_version: &str,
+    sha256: String,
+    mods_sha256: Option<String>,
 ) -> Result<String, String> {
     emitter.emit("installing", 85, "Checking existing files...", "progress.checking_files", &[], 0, 0);
     let extracted_files = walk_files(extract_dir)?;
@@ -851,6 +867,8 @@ fn finalize_install(
 
     let mut inst_info = existing_info.unwrap_or_else(|| InstInfo {
         language: language.to_string(),
+        loc_sha256: None,
+        loc_mods_sha256: None,
         date: String::new(),
         loc_version: String::new(),
         loc_mods_version: String::new(),
@@ -861,6 +879,8 @@ fn finalize_install(
     });
 
     inst_info.language = language.to_string();
+    inst_info.loc_sha256 = Some(sha256);
+    inst_info.loc_mods_sha256 = mods_sha256;
     inst_info.date = display_date;
     inst_info.loc_version = version.to_string();
     inst_info.loc_mods_version = mods_version.to_string();
@@ -939,6 +959,7 @@ pub fn check_lgc_status(lgc_path: &str, exe_version: &str) -> LgcStatus {
                 version: exe_version.to_string(),
                 loc_installed: true,
                 loc_version: info.loc_version,
+                loc_sha256: info.loc_sha256,
                 loc_language,
             }
         }
@@ -947,6 +968,7 @@ pub fn check_lgc_status(lgc_path: &str, exe_version: &str) -> LgcStatus {
             version: exe_version.to_string(),
             loc_installed: false,
             loc_version: String::new(),
+            loc_sha256: None,
             loc_language: prefs_lang.unwrap_or_default(),
         },
     }
@@ -979,6 +1001,8 @@ pub fn check_most_status(most_path: &str, exe_version: &str) -> MostStatus {
                 loc_installed: true,
                 loc_app_version: info.loc_version,
                 loc_mods_version: info.loc_mods_version,
+                loc_app_sha256: info.loc_sha256,
+                loc_mods_sha256: info.loc_mods_sha256,
                 loc_language: info.language,
             }
         }
@@ -988,7 +1012,12 @@ pub fn check_most_status(most_path: &str, exe_version: &str) -> MostStatus {
             loc_installed: false,
             loc_app_version: String::new(),
             loc_mods_version: String::new(),
+            loc_app_sha256: None,
+            loc_mods_sha256: None,
             loc_language: String::new(),
         },
     }
 }
+
+#[cfg(test)]
+mod tests;
