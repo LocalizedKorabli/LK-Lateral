@@ -3,7 +3,13 @@
   import { revealItemInDir } from "@tauri-apps/plugin-opener";
   import { getTranslation, LANGUAGE_DISPLAY, type Language } from "$lib/i18n";
 
-  let { lang = 'zh_CN', onLangChange }: { lang?: Language; onLangChange?: (lang: Language) => void } = $props();
+  let { lang, theme, disabled, onLangChange, onThemeChange }: {
+    lang: Language;
+    theme: 'light' | 'dark';
+    disabled: boolean;
+    onLangChange: (language: Language) => Promise<boolean>;
+    onThemeChange: (theme: 'light' | 'dark') => Promise<boolean>;
+  } = $props();
 
   interface ProxyConfig {
     use_system_proxy: boolean;
@@ -94,18 +100,6 @@
     }
   }
 
-  async function handleLanguageChange(newLang: Language) {
-    try {
-      const config = await invoke<AppConfig>('get_app_config');
-      config.language = newLang;
-      await invoke('save_app_config', { appConfig: config });
-      onLangChange?.(newLang);
-      showToast(t('dialog.settings_saved'), 'success');
-    } catch {
-      showToast(t('error.scan_failed'), 'error');
-    }
-  }
-
   async function saveProxy() {
     if (!proxyConfig.use_system_proxy) {
       if (!proxyConfig.custom_host.trim()) {
@@ -181,16 +175,39 @@
       </h3>
       <select
         class="select w-full max-w-xs"
+        aria-label={t('settings.language')}
+        {disabled}
         value={lang}
-        onchange={(e: Event) => {
-          const target = e.target as HTMLSelectElement;
-          handleLanguageChange(target.value as Language);
+        onchange={async (event) => {
+          const select = event.currentTarget;
+          if (await onLangChange(select.value as Language)) showToast(t('dialog.settings_saved'), 'success');
+          else select.value = lang;
         }}
       >
         {#each Object.entries(LANGUAGE_DISPLAY) as [code, name]}
           <option value={code}>{name}</option>
         {/each}
       </select>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-body">
+      <h3 class="card-title text-lg mb-4">{t('settings.theme')}</h3>
+      <div class="flex gap-2" role="group" aria-label={t('settings.theme')}>
+        {#each (['light', 'dark'] as const) as mode}
+          <button
+            class="btn flex-1"
+            class:btn-primary={theme === mode}
+            class:btn-outline={theme !== mode}
+            aria-pressed={theme === mode}
+            {disabled}
+            onclick={() => onThemeChange(mode)}
+          >
+            {t(`settings.theme_${mode}`)}
+          </button>
+        {/each}
+      </div>
     </div>
   </div>
 
